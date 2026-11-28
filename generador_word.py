@@ -6,12 +6,12 @@ import base64
 import unicodedata
 from docx import Document
 from docx.shared import Pt, Cm
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.oxml import parse_xml
 from docx.oxml.ns import qn, nsdecls
 import db_cloud
 
-MAX_FOTOS_WORD = 8
+MAX_FOTOS_WORD = 10
 
 MAPA_PLANTILLAS = {
     "R01-004-21": ["Plantilla_R01_2.docx", "Plantilla_R01.docx"],
@@ -37,23 +37,23 @@ def insertar_parrafo_antes(parrafo_referencia):
 
 def aplicar_marco_negro_1pt(inline_shape):
     """
-    Aplica marco rectangular negro (#000000) de 1 pt (12700 EMUs),
-    línea sólida con esquinas rectas, sin efectos y sin diseños de imagen.
+    Aplica marco rectangular negro (#000000) de 1 pt (12700 EMUs) con los 4 bordes
+    siempre visibles (sin recorte superior), sin efectos y sin diseños de imagen.
     """
     inline = inline_shape._inline
     spPr = inline.find(".//" + qn("pic:spPr"))
     if spPr is None:
         return
 
-    # Limpiar posibles bordes o efectos previos
+    # Limpiar bordes o efectos previos
     for tag in ("a:ln", "a:effectLst", "a:scene3d", "a:sp3d"):
         existente = spPr.find(qn(tag))
         if existente is not None:
             spPr.remove(existente)
 
-    # Borde sólido negro de 1 pt (1 pt = 12700 EMUs) con esquinas rectas
+    # Borde sólido negro de 1 pt con alineación interior (algn="in") para evitar recorte en Word
     ln_xml = (
-        f'<a:ln {nsdecls("a")} w="12700" cap="flat" cmpd="sng" algn="ctr">'
+        f'<a:ln {nsdecls("a")} w="12700" cap="flat" cmpd="sng" algn="in">'
         f'  <a:solidFill><a:srgbClr val="000000"/></a:solidFill>'
         f'  <a:prstDash val="solid"/>'
         f'  <a:miter lim="800000"/>'
@@ -64,13 +64,50 @@ def aplicar_marco_negro_1pt(inline_shape):
     # Lista de efectos vacía (sin sombra, sin reflejo, sin iluminado, sin 3D)
     spPr.append(parse_xml(f'<a:effectLst {nsdecls("a")}/>'))
 
-    # Margen de extensión de 1 pt para que Word no recorte ninguno de los 4 bordes
+    # Ampliar effectExtent a 3 pt (38100 EMUs) en los 4 lados para impedir cualquier recorte superior
     effect_extent = inline.find(qn("wp:effectExtent"))
     if effect_extent is not None:
-        effect_extent.set("l", "12700")
-        effect_extent.set("t", "12700")
-        effect_extent.set("r", "12700")
-        effect_extent.set("b", "12700")
+        effect_extent.set("l", "38100")
+        effect_extent.set("t", "38100")
+        effect_extent.set("r", "38100")
+        effect_extent.set("b", "38100")
+    else:
+        extent = inline.find(qn("wp:extent"))
+        nuevo_ee = parse_xml(
+            f'<wp:effectExtent {nsdecls("wp")} l="38100" t="38100" r="38100" b="38100"/>'
+        )
+        if extent is not None:
+            extent.addnext(nuevo_ee)
+        else:
+            inline.insert(0, nuevo_ee)
+
+
+def insertar_fotos_centradas(p_firma, lista_b64: list):
+    """Inserta fotos centradas (1 sola centrada o en pares de 2) a 4.16 cm x 7.00 cm con marco negro 1 pt."""
+    for idx_par in range(0, len(lista_b64), 2):
+        par_actual = lista_b64[idx_par : idx_par + 2]
+        p_img = insertar_parrafo_antes(p_firma)
+        p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        # Interlineado sencillo explícito: evita que Word recorte el borde superior de la imagen
+        p_img.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
+        p_img.paragraph_format.space_before = Pt(6)
+        p_img.paragraph_format.space_after = Pt(8)
+
+        for pos_en_par, b64_str in enumerate(par_actual):
+            try:
+                img_bytes = base64.b64decode(b64_str)
+                img_stream = io.BytesIO(img_bytes)
+                run_img = p_img.add_run()
+                inline_shape = run_img.add_picture(
+                    img_stream, width=Cm(7.0), height=Cm(4.16)
+                )
+                aplicar_marco_negro_1pt(inline_shape)
+
+                if pos_en_par == 0 and len(par_actual) == 2:
+                    run_sep = p_img.add_run("    ")
+                    run_sep.font.size = Pt(10)
+            except Exception as e_img:
+                print(f"Advertencia al insertar imagen: {e_img}")
 
 
 def resolver_ruta_plantilla(codigo_formato: str) -> str:
@@ -104,24 +141,52 @@ def reemplazar_fecha_documento(doc, fecha_val: str):
                             p.runs[0].font.size = Pt(10)
 
 
-def extraer_lista_fotos(f1_col, f2_col, fotos_json_col) -> list:
-    """Obtiene hasta 8 imágenes en Base64 desde fotos_json o desde foto_1/foto_2 (folios antiguos)."""
+def extraer_hallazgos_item(obs_texto: str, f1_col, f2_col, fotos_json_col) -> list:
+    """
+    Devuelve una lista estructurada de hallazgos [{'texto': str, 'fotos': [b64, ...]}].
+    Soporta:
+      - Formato nuevo v2 (múltiples hallazgos con sus fotos individuales, máx. 10 fotos por ítem)
+      - Formato anterior v1 (lista plana de fotos en fotos_json)
+      - Folios antiguos (foto_1 y foto_2)
+    """
     if fotos_json_col and fotos_json_col.get("type") != "null":
         val_json = fotos_json_col.get("value")
         if val_json:
             try:
-                lista = json.loads(val_json)
-                if isinstance(lista, list):
-                    return [x for x in lista if x][:MAX_FOTOS_WORD]
+                parsed = json.loads(val_json)
+                # Formato nuevo v2: {"v": 2, "hallazgos": [{"texto": "...", "fotos": [...]}]}
+                if isinstance(parsed, dict) and isinstance(parsed.get("hallazgos"), list):
+                    hallazgos = []
+                    fotos_acum = 0
+                    for h in parsed["hallazgos"]:
+                        txt_h = str(h.get("texto", "") or "").strip()
+                        raw_fotos = [x for x in (h.get("fotos") or []) if x]
+                        restantes = max(0, MAX_FOTOS_WORD - fotos_acum)
+                        fotos_h = raw_fotos[:restantes]
+                        fotos_acum += len(fotos_h)
+                        if txt_h or fotos_h:
+                            hallazgos.append({"texto": txt_h, "fotos": fotos_h})
+                    return hallazgos
+
+                # Formato anterior v1: ["b64_1", "b64_2", ...]
+                if isinstance(parsed, list):
+                    fotos_v1 = [x for x in parsed if x][:MAX_FOTOS_WORD]
+                    if obs_texto or fotos_v1:
+                        return [{"texto": obs_texto, "fotos": fotos_v1}]
             except Exception:
                 pass
 
+    # Respaldo para folios históricos con foto_1 / foto_2 o solo texto
     fotos_legacy = []
     if f1_col and f1_col.get("type") != "null" and f1_col.get("value"):
         fotos_legacy.append(f1_col["value"])
     if f2_col and f2_col.get("type") != "null" and f2_col.get("value"):
         fotos_legacy.append(f2_col["value"])
-    return fotos_legacy[:MAX_FOTOS_WORD]
+
+    if obs_texto or fotos_legacy:
+        return [{"texto": obs_texto, "fotos": fotos_legacy[:MAX_FOTOS_WORD]}]
+
+    return []
 
 
 def generar_desde_plantilla(inspeccion_id: int) -> str:
@@ -141,7 +206,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
         fecha_val = fecha_raw
     obs_general = str(fila_cab[4]["value"] or "Sin observaciones.")
 
-    # 2. Consultar Detalles (incluyendo fotos_json)
+    # 2. Consultar Detalles
     sql_det = f"""
     SELECT item_nro, equipo_elemento, estado_operativo, observacion_item, foto_1, foto_2, fotos_json
     FROM inspecciones_detalle
@@ -155,14 +220,14 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
     lista_items_ordenados = []
     for f in filas_det:
         num_it = int(f[0]["value"])
-        lista_fotos = extraer_lista_fotos(f[4], f[5], f[6] if len(f) > 6 else None)
+        obs_txt = str(f[3]["value"] or "").strip()
+        hallazgos = extraer_hallazgos_item(obs_txt, f[4], f[5], f[6] if len(f) > 6 else None)
         item_obj = {
             "item": num_it,
             "equipo": str(f[1]["value"] or "").strip(),
             "norm": normalizar_texto(str(f[1]["value"] or "")),
             "estado": str(f[2]["value"] or "").strip(),
-            "obs": str(f[3]["value"] or "").strip(),
-            "fotos": lista_fotos
+            "hallazgos": hallazgos
         }
         datos_items[num_it] = item_obj
         lista_items_ordenados.append(item_obj)
@@ -195,8 +260,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
                 if item_detectado and item_detectado in datos_items:
                     info = datos_items[item_detectado]
                     estado = info["estado"]
-                    obs_texto = info["obs"]
-                    fotos = info["fotos"]
+                    hallazgos = info["hallazgos"]
 
                     celda_op = celdas[-3]
                     celda_inp = celdas[-2]
@@ -220,7 +284,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
                                 p_m.runs[0].font.name = "Arial Narrow"
                                 p_m.runs[0].font.size = Pt(9.5)
 
-                    if obs_texto or fotos:
+                    if hallazgos:
                         p_obs_celda = celda_obs.paragraphs[0]
                         p_obs_celda.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
@@ -239,8 +303,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
                             "correlativo": contador_obs,
                             "item": item_detectado,
                             "equipo": info["equipo"],
-                            "detalle": obs_texto,
-                            "fotos": fotos[:MAX_FOTOS_WORD]
+                            "hallazgos": hallazgos
                         })
                         contador_obs += 1
 
@@ -278,8 +341,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
 
                 if info_match:
                     estado = info_match["estado"]
-                    obs_texto = info_match["obs"]
-                    fotos = info_match["fotos"]
+                    hallazgos = info_match["hallazgos"]
 
                     for idx_opt in [-4, -3, -2, -1]:
                         celdas[idx_opt].text = ""
@@ -289,7 +351,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
                     p_m = celda_marca.paragraphs[0]
                     p_m.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-                    if obs_texto or fotos:
+                    if hallazgos:
                         r_x = p_m.add_run("X ")
                         r_x.font.bold = True
                         r_x.font.name = "Arial Narrow"
@@ -310,8 +372,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
                             "correlativo": contador_obs,
                             "item": info_match["item"],
                             "equipo": info_match["equipo"],
-                            "detalle": obs_texto,
-                            "fotos": fotos[:MAX_FOTOS_WORD]
+                            "hallazgos": hallazgos
                         })
                         contador_obs += 1
                     else:
@@ -321,7 +382,7 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
                         r_x.font.size = Pt(9.5)
 
     # =========================================================================
-    # 5. SECCIÓN INFERIOR: OBSERVACIONES, HASTA 8 FOTOS CON MARCO NEGRO 1 PT Y FIRMA
+    # 5. SECCIÓN INFERIOR: HALLAZGOS INDIVIDUALES + SUS FOTOS (MARCO NEGRO 1 PT)
     # =========================================================================
     p_obs_titulo = None
     p_firma = None
@@ -350,54 +411,81 @@ def generar_desde_plantilla(inspeccion_id: int) -> str:
 
         if lista_observaciones_pie:
             for obs_data in lista_observaciones_pie:
-                p_texto = insertar_parrafo_antes(p_firma)
-                p_texto.paragraph_format.space_before = Pt(6)
-                p_texto.paragraph_format.space_after = Pt(4)
+                hallazgos = obs_data["hallazgos"]
 
-                r_pref = p_texto.add_run("OBS ")
-                r_pref.bold = True
-                r_pref.font.name = "Arial Narrow"
-                r_pref.font.size = Pt(10)
+                # CASO 1: Un solo hallazgo en el ítem
+                if len(hallazgos) == 1:
+                    h0 = hallazgos[0]
+                    p_texto = insertar_parrafo_antes(p_firma)
+                    p_texto.paragraph_format.space_before = Pt(6)
+                    p_texto.paragraph_format.space_after = Pt(4)
+                    p_texto.paragraph_format.keep_with_next = bool(h0["fotos"])
 
-                r_sub_h2 = p_texto.add_run(f"({obs_data['correlativo']})")
-                r_sub_h2.bold = True
-                r_sub_h2.font.name = "Arial Narrow"
-                r_sub_h2.font.size = Pt(10)
-                r_sub_h2.font.subscript = True
+                    r_pref = p_texto.add_run("OBS ")
+                    r_pref.bold = True
+                    r_pref.font.name = "Arial Narrow"
+                    r_pref.font.size = Pt(10)
 
-                r_eq = p_texto.add_run(f" - Ítem {obs_data['item']} ({obs_data['equipo']}): ")
-                r_eq.bold = True
-                r_eq.font.name = "Arial Narrow"
-                r_eq.font.size = Pt(10)
+                    r_sub = p_texto.add_run(f"({obs_data['correlativo']})")
+                    r_sub.bold = True
+                    r_sub.font.name = "Arial Narrow"
+                    r_sub.font.size = Pt(10)
+                    r_sub.font.subscript = True
 
-                r_det = p_texto.add_run(obs_data["detalle"])
-                r_det.font.name = "Arial Narrow"
-                r_det.font.size = Pt(10)
+                    r_eq = p_texto.add_run(f" - Ítem {obs_data['item']} ({obs_data['equipo']}): ")
+                    r_eq.bold = True
+                    r_eq.font.name = "Arial Narrow"
+                    r_eq.font.size = Pt(10)
 
-                # Inserta hasta 8 fotos centradas en pares (4.16 cm x 7.00 cm) con marco negro 1 pt
-                fotos_obs = obs_data["fotos"][:MAX_FOTOS_WORD]
-                for idx_par in range(0, len(fotos_obs), 2):
-                    par_actual = fotos_obs[idx_par : idx_par + 2]
-                    p_img = insertar_parrafo_antes(p_firma)
-                    p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    p_img.paragraph_format.space_before = Pt(5)
-                    p_img.paragraph_format.space_after = Pt(7)
+                    r_det = p_texto.add_run(h0["texto"] if h0["texto"] else "Evidencia fotográfica:")
+                    r_det.font.name = "Arial Narrow"
+                    r_det.font.size = Pt(10)
 
-                    for pos_en_par, b64_str in enumerate(par_actual):
-                        try:
-                            img_bytes = base64.b64decode(b64_str)
-                            img_stream = io.BytesIO(img_bytes)
-                            run_img = p_img.add_run()
-                            inline_shape = run_img.add_picture(
-                                img_stream, width=Cm(7.0), height=Cm(4.16)
-                            )
-                            aplicar_marco_negro_1pt(inline_shape)
+                    if h0["fotos"]:
+                        insertar_fotos_centradas(p_firma, h0["fotos"])
 
-                            if pos_en_par == 0 and len(par_actual) == 2:
-                                run_sep = p_img.add_run("    ")
-                                run_sep.font.size = Pt(10)
-                        except Exception as e_img:
-                            print(f"Advertencia al insertar imagen: {e_img}")
+                # CASO 2: Múltiples hallazgos en el mismo ítem -> a), b), c)... cada uno con su(s) foto(s) debajo
+                else:
+                    p_cab = insertar_parrafo_antes(p_firma)
+                    p_cab.paragraph_format.space_before = Pt(8)
+                    p_cab.paragraph_format.space_after = Pt(4)
+                    p_cab.paragraph_format.keep_with_next = True
+
+                    r_pref = p_cab.add_run("OBS ")
+                    r_pref.bold = True
+                    r_pref.font.name = "Arial Narrow"
+                    r_pref.font.size = Pt(10)
+
+                    r_sub = p_cab.add_run(f"({obs_data['correlativo']})")
+                    r_sub.bold = True
+                    r_sub.font.name = "Arial Narrow"
+                    r_sub.font.size = Pt(10)
+                    r_sub.font.subscript = True
+
+                    r_eq = p_cab.add_run(f" - Ítem {obs_data['item']} ({obs_data['equipo']}):")
+                    r_eq.bold = True
+                    r_eq.font.name = "Arial Narrow"
+                    r_eq.font.size = Pt(10)
+
+                    for idx_h, h in enumerate(hallazgos):
+                        letra = chr(97 + idx_h) if idx_h < 26 else str(idx_h + 1)
+                        p_h = insertar_parrafo_antes(p_firma)
+                        p_h.paragraph_format.left_indent = Cm(0.4)
+                        p_h.paragraph_format.space_before = Pt(4)
+                        p_h.paragraph_format.space_after = Pt(4)
+                        p_h.paragraph_format.keep_with_next = bool(h["fotos"])
+
+                        r_let = p_h.add_run(f"{letra}) ")
+                        r_let.bold = True
+                        r_let.font.name = "Arial Narrow"
+                        r_let.font.size = Pt(10)
+
+                        r_txt = p_h.add_run(h["texto"] if h["texto"] else "Evidencia fotográfica:")
+                        r_txt.font.name = "Arial Narrow"
+                        r_txt.font.size = Pt(10)
+
+                        if h["fotos"]:
+                            insertar_fotos_centradas(p_firma, h["fotos"])
         else:
             p_sin_obs = insertar_parrafo_antes(p_firma)
             p_sin_obs.paragraph_format.space_after = Pt(12)
