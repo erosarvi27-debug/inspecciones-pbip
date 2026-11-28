@@ -12,7 +12,8 @@ try:
 except ImportError:
     PIL_DISPONIBLE = False
 
-MAX_FOTOS = 8
+MAX_FOTOS_ITEM = 10
+MAX_HALLAZGOS_ITEM = 10
 
 st.set_page_config(
     page_title="SGCS PBIP | Terminal Portuario San Nicolás",
@@ -22,7 +23,7 @@ st.set_page_config(
 )
 
 # ==============================================================================
-# ESTILO VISUAL EJECUTIVO CORPORATIVO (MARINO / ACERO / CARMÍN SHP)
+# ESTILO VISUAL EJECUTIVO DE ALTO CONTRASTE
 # ==============================================================================
 st.markdown("""
 <style>
@@ -37,7 +38,7 @@ st.markdown("""
         color: #0f172a !important;
     }
 
-    /* Sidebar limpio de alto contraste (evita cajas blanco sobre blanco) */
+    /* Sidebar limpio de alto contraste */
     section[data-testid="stSidebar"] {
         background-color: #ffffff !important;
         border-right: 1px solid #cbd5e1 !important;
@@ -49,7 +50,7 @@ st.markdown("""
         color: #0f172a !important;
     }
 
-    /* Tarjeta institucional del Sidebar (único bloque oscuro controlado) */
+    /* Tarjeta institucional del Sidebar */
     .sidebar-brand {
         background: linear-gradient(135deg, #0a192f 0%, #133b6e 100%) !important;
         border-left: 4px solid #e63946 !important;
@@ -153,7 +154,7 @@ st.markdown("""
         border: 1px solid #cbd5e1;
         border-radius: 12px;
         padding: 1rem 1.2rem 0.85rem 1.2rem;
-        margin-top: 0.65rem;
+        margin-top: 0.75rem;
         margin-bottom: 0.45rem;
         box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
     }
@@ -198,6 +199,29 @@ st.markdown("""
     .pill-alert { background: #fee2e2 !important; color: #991b1b !important; }
     .pill-warn { background: #fef3c7 !important; color: #92400e !important; }
 
+    /* Etiqueta de hallazgo interno */
+    .hallazgo-badge {
+        display: inline-block;
+        background: #e2e8f0;
+        color: #0f2d52 !important;
+        font-size: 0.78rem;
+        font-weight: 700;
+        padding: 0.2rem 0.65rem;
+        border-radius: 6px;
+        border-left: 3px solid #e63946;
+    }
+    .foto-counter-chip {
+        display: inline-block;
+        background: #eff6ff;
+        color: #1d4ed8 !important;
+        border: 1px solid #bfdbfe;
+        font-size: 0.78rem;
+        font-weight: 600;
+        padding: 0.3rem 0.75rem;
+        border-radius: 8px;
+        margin-top: 0.3rem;
+    }
+
     /* KPIs */
     .kpi-card {
         background: #ffffff !important;
@@ -231,12 +255,27 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # Inicialización automática de la base de datos en Turso
-if "db_initialized_v3" not in st.session_state:
+if "db_initialized_v4" not in st.session_state:
     try:
         db_cloud.init_tablas()
-        st.session_state["db_initialized_v3"] = True
+        st.session_state["db_initialized_v4"] = True
     except Exception:
         pass
+
+# ==============================================================================
+# CALLBACKS PARA AGREGAR / QUITAR HALLAZGOS SIN PERDER LA PESTAÑA ACTIVA
+# ==============================================================================
+def agregar_hallazgo_cb(state_key: str, next_key: str):
+    if len(st.session_state[state_key]) < MAX_HALLAZGOS_ITEM:
+        nuevo_id = st.session_state[next_key]
+        st.session_state[state_key].append(nuevo_id)
+        st.session_state[next_key] = nuevo_id + 1
+
+
+def quitar_hallazgo_cb(state_key: str, hid_borrar: int):
+    if len(st.session_state[state_key]) > 1 and hid_borrar in st.session_state[state_key]:
+        st.session_state[state_key].remove(hid_borrar)
+
 
 # ==============================================================================
 # CATÁLOGO OFICIAL DE FORMATOS PBIP
@@ -406,6 +445,7 @@ PREGUNTAS_CHECKLIST = {
     ]
 }
 
+
 def optimizar_y_codificar_b64(archivo_subido) -> str:
     """Corrige orientación EXIF de cámara móvil, comprime a JPEG liviano y codifica en Base64."""
     if archivo_subido is None:
@@ -416,15 +456,16 @@ def optimizar_y_codificar_b64(archivo_subido) -> str:
 
     try:
         img = Image.open(io.BytesIO(raw_bytes))
-        img = ImageOps.exif_transpose(img)  # Evita fotos giradas desde el celular
+        img = ImageOps.exif_transpose(img)
         if img.mode in ("RGBA", "P"):
             img = img.convert("RGB")
-        img.thumbnail((960, 960), Image.Resampling.LANCZOS)
+        img.thumbnail((720, 720), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
-        img.save(buffer, format="JPEG", quality=78, optimize=True)
+        img.save(buffer, format="JPEG", quality=68, optimize=True)
         return base64.b64encode(buffer.getvalue()).decode("utf-8")
     except Exception:
         return base64.b64encode(raw_bytes).decode("utf-8")
+
 
 # ==============================================================================
 # BARRA LATERAL EJECUTIVA
@@ -466,8 +507,10 @@ with st.sidebar:
                 )
         except Exception as err:
             st.error(f"Error: {err}")
+
     st.divider()
     st.caption(f"⚙️ Frontend: Streamlit v{st.__version__}")
+
 # ==============================================================================
 # ENCABEZADO HERO CORPORATIVO
 # ==============================================================================
@@ -483,13 +526,13 @@ st.markdown(f"""
         <span class="hero-chip">📅 Fecha: <b>{fecha_str_bonita}</b></span>
         <span class="hero-chip">🕒 Turno: <b>{turno}</b></span>
         <span class="hero-chip">👤 Inspector: <b>{responsable}</b></span>
-        <span class="hero-chip">📷 Hasta <b>{MAX_FOTOS} fotos</b> por ítem</span>
+        <span class="hero-chip">📷 Hasta <b>{MAX_FOTOS_ITEM} fotos</b> por ítem</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
 
 # ==============================================================================
-# CUERPO DE EVALUACIÓN POR ZONAS / SECCIONES
+# CUERPO DE EVALUACIÓN POR ZONAS / SECCIONES (CON MÚLTIPLES HALLAZGOS POR ÍTEM)
 # ==============================================================================
 items_actuales = INVENTARIO_R01 if formato_sel == "R01-004-21" else PREGUNTAS_CHECKLIST[formato_sel]
 opciones_estado = info_fmt["opciones"]
@@ -510,7 +553,6 @@ for idx, zona in enumerate(zonas):
             key_prefix = f"{formato_sel}_{eq['it']}"
             est_prev = st.session_state.get(f"est_{key_prefix}", opciones_estado[0])
 
-            # Estilo dinámico de tarjeta según el estado seleccionado
             if est_prev in ["OP", "SI"]:
                 card_cls, pill_cls, pill_txt = "card-ok", "pill-ok", f"✓ {est_prev}"
             elif est_prev == estado_alerta:
@@ -521,7 +563,7 @@ for idx, zona in enumerate(zonas):
             sub_info = (
                 f"Marca: <b>{eq.get('marca', '-')}</b> &nbsp;•&nbsp; Serie: <b>{eq.get('serie', '-')}</b>"
                 if formato_sel == "R01-004-21"
-                else f"Punto de verificación normativa PBIP"
+                else "Punto de verificación normativa PBIP"
             )
 
             st.markdown(f"""
@@ -537,7 +579,7 @@ for idx, zona in enumerate(zonas):
             </div>
             """, unsafe_allow_html=True)
 
-            col_est, col_chk = st.columns([1.6, 1.4])
+            col_est, col_chk = st.columns([1.5, 1.5])
             with col_est:
                 estado = st.radio(
                     f"Estado {eq['it']}",
@@ -548,46 +590,101 @@ for idx, zona in enumerate(zonas):
                 )
             with col_chk:
                 tiene_obs = st.checkbox(
-                    f"📝 Añadir Observación / Fotos (hasta {MAX_FOTOS})",
+                    f"📝 Registrar Hallazgos / Fotos (hasta {MAX_FOTOS_ITEM} fotos)",
                     value=(estado == estado_alerta),
                     key=f"chk_{key_prefix}"
                 )
 
-            obs_item = ""
-            lista_fotos_b64 = []
+            hallazgos_item = []
 
             if tiene_obs or (estado == estado_alerta):
-                c_obs, c_fot = st.columns([1.2, 1.3])
-                with c_obs:
-                    obs_item = st.text_area(
-                        f"Detalle técnico de la observación (Ítem #{eq['it']}):",
-                        key=f"obs_{key_prefix}",
-                        placeholder="Describe el hallazgo, estado del candado/equipo o acción requerida...",
-                        height=100
-                    )
-                with c_fot:
-                    archivos_fotos = st.file_uploader(
-                        f"📷 Evidencias fotográficas (Máximo {MAX_FOTOS} fotos):",
-                        type=["jpg", "jpeg", "png"],
-                        accept_multiple_files=True,
-                        key=f"fot_{key_prefix}"
-                    )
-                    if archivos_fotos:
-                        total_subidas = len(archivos_fotos)
-                        if total_subidas > MAX_FOTOS:
-                            st.warning(f"⚠️ Seleccionaste {total_subidas} fotos. Solo se incluirán las primeras {MAX_FOTOS} en el informe.")
-                        else:
-                            st.caption(f"✅ {total_subidas} de {MAX_FOTOS} fotos listas para el informe Word.")
+                state_key = f"h_ids_{key_prefix}"
+                next_key = f"h_next_{key_prefix}"
+                if state_key not in st.session_state:
+                    st.session_state[state_key] = [1]
+                    st.session_state[next_key] = 2
 
-                        seleccionadas = archivos_fotos[:MAX_FOTOS]
-                        # Galería en miniatura (4 columnas)
-                        cols_prev = st.columns(4)
-                        for idx_f, arch in enumerate(seleccionadas):
-                            b64_img = optimizar_y_codificar_b64(arch)
-                            if b64_img:
-                                lista_fotos_b64.append(b64_img)
-                            with cols_prev[idx_f % 4]:
-                                st.image(arch, caption=f"Foto {idx_f + 1}", use_container_width=True)
+                fotos_usadas_item = 0
+                lista_ids = st.session_state[state_key]
+
+                for idx_h, hid in enumerate(lista_ids):
+                    letra = chr(97 + idx_h) if idx_h < 26 else str(idx_h + 1)
+                    with st.container(border=True):
+                        c_hdr_l, c_hdr_r = st.columns([4, 1])
+                        with c_hdr_l:
+                            st.markdown(
+                                f'<span class="hallazgo-badge">Hallazgo {letra}) — Ítem #{eq["it"]:02d}</span>',
+                                unsafe_allow_html=True
+                            )
+                        with c_hdr_r:
+                            if len(lista_ids) > 1:
+                                st.button(
+                                    "🗑️ Quitar",
+                                    key=f"del_{key_prefix}_{hid}",
+                                    on_click=quitar_hallazgo_cb,
+                                    args=(state_key, hid),
+                                    use_container_width=True
+                                )
+
+                        c_obs, c_fot = st.columns([1.3, 1.2])
+                        with c_obs:
+                            txt_h = st.text_area(
+                                f"Descripción del hallazgo {letra}):",
+                                key=f"obs_{key_prefix}_{hid}",
+                                placeholder=f"Ej. El candado de la puerta N°... presenta corrosión y requiere mantenimiento...",
+                                height=95
+                            )
+                        with c_fot:
+                            archivos_h = st.file_uploader(
+                                f"📷 Foto(s) del hallazgo {letra}) (opcional):",
+                                type=["jpg", "jpeg", "png"],
+                                accept_multiple_files=True,
+                                key=f"fot_{key_prefix}_{hid}"
+                            )
+                            fotos_h_b64 = []
+                            if archivos_h:
+                                cupo_restante = max(0, MAX_FOTOS_ITEM - fotos_usadas_item)
+                                if len(archivos_h) > cupo_restante:
+                                    st.warning(
+                                        f"⚠️ Límite de {MAX_FOTOS_ITEM} fotos por ítem alcanzado. "
+                                        f"Solo se incluirán {cupo_restante} foto(s) en este hallazgo."
+                                    )
+                                seleccionadas = archivos_h[:cupo_restante]
+                                if seleccionadas:
+                                    cols_prev = st.columns(min(3, len(seleccionadas)))
+                                    for idx_f, arch in enumerate(seleccionadas):
+                                        b64_img = optimizar_y_codificar_b64(arch)
+                                        if b64_img:
+                                            fotos_h_b64.append(b64_img)
+                                        with cols_prev[idx_f % 3]:
+                                            st.image(arch, caption=f"{letra}) Foto {idx_f + 1}", use_container_width=True)
+                                    fotos_usadas_item += len(seleccionadas)
+
+                        if txt_h.strip() or fotos_h_b64:
+                            hallazgos_item.append({
+                                "texto": txt_h.strip(),
+                                "fotos": fotos_h_b64
+                            })
+
+                # Barra inferior del ítem: botón para sumar otro hallazgo + contador de fotos
+                c_add, c_cnt = st.columns([1.6, 1.4])
+                with c_add:
+                    if len(lista_ids) < MAX_HALLAZGOS_ITEM:
+                        st.button(
+                            f"➕ Añadir otro hallazgo al Ítem #{eq['it']:02d}",
+                            key=f"add_{key_prefix}",
+                            on_click=agregar_hallazgo_cb,
+                            args=(state_key, next_key)
+                        )
+                    else:
+                        st.caption(f"Máximo de {MAX_HALLAZGOS_ITEM} hallazgos alcanzado en este ítem.")
+                with c_cnt:
+                    st.markdown(
+                        f'<div style="text-align:right;"><span class="foto-counter-chip">'
+                        f'📸 Fotos en Ítem #{eq["it"]:02d}: <b>{fotos_usadas_item} / {MAX_FOTOS_ITEM}</b>'
+                        f'</span></div>',
+                        unsafe_allow_html=True
+                    )
 
             respuestas.append({
                 "it": eq["it"],
@@ -596,8 +693,7 @@ for idx, zona in enumerate(zonas):
                 "marca": eq.get("marca", ""),
                 "serie": eq.get("serie", ""),
                 "estado": estado,
-                "obs": obs_item.strip(),
-                "fotos": lista_fotos_b64
+                "hallazgos": hallazgos_item
             })
 
 # ==============================================================================
@@ -606,8 +702,9 @@ for idx, zona in enumerate(zonas):
 st.divider()
 total_it = len(respuestas)
 total_ok = sum(1 for r in respuestas if r["estado"] in ["OP", "SI"])
-total_obs = sum(1 for r in respuestas if r["obs"] or len(r["fotos"]) > 0)
-total_fotos_gral = sum(len(r["fotos"]) for r in respuestas)
+total_hallazgos = sum(len(r["hallazgos"]) for r in respuestas)
+total_items_obs = sum(1 for r in respuestas if len(r["hallazgos"]) > 0)
+total_fotos_gral = sum(len(h["fotos"]) for r in respuestas for h in r["hallazgos"])
 pct_conf = (total_ok / total_it * 100) if total_it > 0 else 0
 
 st.markdown("#### 📊 Resumen de la Inspección en Curso")
@@ -619,7 +716,7 @@ with k1:
 with k2:
     st.markdown(f'<div class="kpi-card"><div class="kpi-value" style="color:#059669;">{total_ok} / {total_it}</div><div class="kpi-label">Conformes / OP</div></div>', unsafe_allow_html=True)
 with k3:
-    st.markdown(f'<div class="kpi-card"><div class="kpi-value" style="color:#dc2626;">{total_obs}</div><div class="kpi-label">Hallazgos (OBS)</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="kpi-card"><div class="kpi-value" style="color:#dc2626;">{total_hallazgos}</div><div class="kpi-label">Hallazgos ({total_items_obs} ítems)</div></div>', unsafe_allow_html=True)
 with k4:
     st.markdown(f'<div class="kpi-card"><div class="kpi-value" style="color:#2563eb;">{total_fotos_gral}</div><div class="kpi-label">Fotos Adjuntas</div></div>', unsafe_allow_html=True)
 
@@ -631,7 +728,7 @@ obs_gral = st.text_input(
 
 if st.button("💾 GUARDAR INSPECCIÓN EN LA NUBE Y GENERAR WORD OFICIAL", type="primary", use_container_width=True):
     try:
-        with st.spinner("1/2 Sincronizando inspección y fotografías comprimidas con Turso Cloud..."):
+        with st.spinner("1/2 Sincronizando hallazgos y fotografías con Turso Cloud..."):
             sql_cab = """
             INSERT INTO inspecciones_cabecera (codigo_formato, fecha_inspeccion, responsable_inspeccion, turno, observacion_general)
             VALUES (?, ?, ?, ?, ?);
@@ -642,7 +739,22 @@ if st.button("💾 GUARDAR INSPECCIÓN EN LA NUBE Y GENERAR WORD OFICIAL", type=
             cab_id = int(res_id["rows"][0][0]["value"])
 
             for r in respuestas:
-                fotos_json_str = json.dumps(r["fotos"]) if r["fotos"] else None
+                hallazgos_r = r["hallazgos"]
+                if len(hallazgos_r) == 1:
+                    obs_resumen = hallazgos_r[0]["texto"]
+                elif len(hallazgos_r) > 1:
+                    obs_resumen = "\n".join(
+                        f"{chr(97 + i)}) {h['texto']}" for i, h in enumerate(hallazgos_r) if h["texto"]
+                    )
+                else:
+                    obs_resumen = ""
+
+                fotos_json_str = (
+                    json.dumps({"v": 2, "hallazgos": hallazgos_r})
+                    if hallazgos_r
+                    else None
+                )
+
                 sql_det = """
                 INSERT INTO inspecciones_detalle
                 (cabecera_id, item_nro, ubicacion, equipo_elemento, marca, serie, estado_operativo, observacion_item, accion_correctiva, foto_1, foto_2, fotos_json)
@@ -656,16 +768,19 @@ if st.button("💾 GUARDAR INSPECCIÓN EN LA NUBE Y GENERAR WORD OFICIAL", type=
                     r["marca"],
                     r["serie"],
                     r["estado"],
-                    r["obs"],
+                    obs_resumen,
                     "",
                     None,
                     None,
                     fotos_json_str
                 ])
 
-        with st.spinner("2/2 Compilando formato Word oficial con subíndices y evidencias fotográficas..."):
+        with st.spinner("2/2 Compilando formato Word oficial con hallazgos ordenados y bordes completos..."):
             archivo_generado = generador_word.generar_desde_plantilla(inspeccion_id=cab_id)
-            st.success(f"✅ ¡Inspección {formato_sel} guardada con éxito! (Folio N° {cab_id} — {total_fotos_gral} fotos procesadas)")
+            st.success(
+                f"✅ ¡Inspección {formato_sel} guardada con éxito! "
+                f"(Folio N° {cab_id} — {total_hallazgos} hallazgos y {total_fotos_gral} fotos procesadas)"
+            )
 
             with open(archivo_generado, "rb") as f:
                 st.download_button(
