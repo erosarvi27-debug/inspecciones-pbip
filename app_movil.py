@@ -308,9 +308,15 @@ if "db_initialized_v4" not in st.session_state:
         pass
 
 # ==============================================================================
-# ASISTENTE DE VOZ Y REDACCIÓN IA (GEMINI API MULTIMODAL VÍA REQUESTS)
+# DESCUBRIMIENTO AUTOMÁTICO DE MODELOS GEMINI + RAZONAMIENTO MEDIO
 # ==============================================================================
-MODELOS_GEMINI = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+MODELOS_RESPALDO = [
+    "gemini-3-flash-preview",
+    "gemini-3-pro-preview",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+]
 
 
 def obtener_gemini_api_key() -> str:
@@ -329,11 +335,151 @@ def obtener_gemini_api_key() -> str:
     return ""
 
 
-def transcribir_audio_ia(audio_bytes: bytes, mime_type: str, formato: str, ubicacion: str, item_desc: str) -> str:
+@st.cache_data(ttl=300, show_spinner=False)
+def consultar_modelos_habilitados(api_key: str) -> list:
     """
-    Transcribe un dictado de voz (desde celular o PC) a texto limpio en español
-    con terminología portuaria PBIP/BASC usando Gemini multimodal.
+    Consulta directamente la API de Google para obtener los modelos activos
+    disponibles para esta API key y los ordena por capacidad de razonamiento.
     """
+    if not api_key:
+        return MODELOS_RESPALDO
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    try:
+        resp = requests.get(url, timeout=15)
+        if resp.status_code != 200:
+            return MODELOS_RESPALDO
+
+        data = resp.json()
+        modelos_validos = []
+        exclusiones = ("embedding", "imagen", "veo", "aqa", "tts", "robotics", "computer-use")
+
+        for m in data.get("models", []):
+            metodos = m.get("supportedGenerationMethods", [])
+            if "generateContent" not in metodos:
+                continue
+            nombre = m.get("name", "").replace("models/", "").strip()
+            if not nombre or any(ex in nombre.lower() for ex in exclusiones):
+                continue
+            if "gemini" in nombre.lower():
+                modelos_validos.append(nombre)
+
+        if not modelos_validos:
+            return MODELOS_RESPALDO
+
+        def prioridad_modelo(nombre_m: str) -> int:
+            nl = nombre_m.lower()
+            if "gemini-3" in nl and "flash" in nl:
+                return 1
+            if "gemini-3" in nl and "pro" in nl:
+                return 2
+            if "gemini-2.5-pro" in nl:
+                return 3
+            if "gemini-2.5-flash" in nl and "lite" not in nl:
+                return 4
+            if "gemini-2.5-flash-lite" in nl:
+                return 5
+            return 10
+
+        modelos_ordenados = sorted(list(dict.fromkeys(modelos_validos)), key=prioridad_modelo)
+        return modelos_ordenados
+    except Exception:
+        return MODELOS_RESPALDO
+
+
+def construir_generation_config(modelo: str, nivel_razonamiento: str, temperatura: float, como_json: bool = False) -> dict:
+    """
+    Configura el nivel de razonamiento (Bajo / Medio / Alto) adaptado a Gemini 3.x y 2.5.x.
+    """
+    cfg = {"temperature": temperatura}
+    if como_json:
+        cfg["responseMimeType"] = "application/json"
+
+    ml = modelo.lower()
+    mapa_nivel_g3 = {"Bajo": "LOW", "Medio": "MEDIUM", "Alto": "HIGH"}
+    mapa_budget_g25 = {"Bajo": 1024, "Medio": 8192, "Alto": 24576}
+
+    if "gemini-3" in ml:
+        cfg["thinkingConfig"] = {"thinkingLevel": mapa_nivel_g3.get(nivel_razonamiento, "MEDIUM")}
+    elif "gemini-2.5" in ml and "lite" not in ml:
+        cfg["thinkingConfig"] = {"thinkingBudget": mapa_budget_g25.get(nivel_razonamiento, 8192)}
+
+    return cfg
+
+
+def ejecutar_llamada_gemini(
+    api_key: str,
+    contents: list,
+    modelo_preferido: str,
+    modelos_disponibles: list,
+    nivel_razonamiento: str,
+    temperatura: float,
+    como_json: bool = False
+) -> str:
+    """Ejecuta generateContent probando el modelo elegido y haciendo respaldo automático si alguno falla."""
+    candidatos = [modelo_preferido] + [m for m in modelos_disponibles if m != modelo_preferido]
+    ultimo_error = "Sin respuesta del servidor"
+
+    for modelo in candidatos:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
+        gen_cfg = construir_generation_config(modelo, nivel_razonamiento, temperatura, como_json)
+        payload = {"contents": contents, "generationConfig": gen_cfg}
+
+        try:
+            resp = requests.post(url, json=payload, timeout=30)
+
+            # Si el modelo rechaza thinkingConfig con 400, reintentar sin thinkingConfig
+            if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
+                gen_cfg_sin_thinking = {k: v for k, v in gen_cfg.items() if k != "thinkingConfig"}
+                resp = requests.post(
+                    url,
+                    json={"contents": contents, "generationConfig": gen_cfg_sin_thinking},
+                    timeout=30
+                )
+
+            if resp.status_code in (401, 403):
+                raise RuntimeError("Clave GEMINI_API_KEY inválida o sin permisos. Verifica tu clave en Google AI Studio.")
+
+            if resp.status_code == 429:
+                ultimo_error = f"Cuota temporal alcanzada en {modelo}."
+                continue
+
+            if resp.status_code != 200:
+                try:
+                    detalle = resp.json().get("error", {}).get("message", f"HTTP {resp.status_code}")
+                except Exception:
+                    detalle = f"HTTP {resp.status_code}"
+                ultimo_error = f"{modelo}: {detalle}"
+                continue
+
+            data = resp.json()
+            partes = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            # Ignorar bloques internos de pensamiento (thought=True) y tomar la respuesta final
+            textos = [p.get("text", "") for p in partes if "text" in p and not p.get("thought", False)]
+            resultado = " ".join(textos).strip()
+            if resultado:
+                return resultado
+
+        except RuntimeError:
+            raise
+        except Exception as err:
+            ultimo_error = f"{modelo}: {err}"
+            continue
+
+    raise RuntimeError(f"No se pudo completar la solicitud con IA ({ultimo_error}).")
+
+
+def transcribir_audio_ia(
+    audio_bytes: bytes,
+    mime_type: str,
+    formato: str,
+    ubicacion: str,
+    item_desc: str,
+    modelo_preferido: str,
+    modelos_disponibles: list,
+    nivel_razonamiento: str
+) -> str:
+    """Transcribe un dictado de voz (celular o PC) a texto limpio PBIP/BASC."""
     api_key = obtener_gemini_api_key()
     if not api_key:
         raise ValueError(
@@ -353,53 +499,39 @@ def transcribir_audio_ia(audio_bytes: bytes, mime_type: str, formato: str, ubica
         "5. Devuelve ÚNICAMENTE el texto transcrito limpio. Si el audio solo contiene ruido o silencio, devuelve vacío."
     )
 
-    payload = {
-        "contents": [{
-            "parts": [
-                {"text": prompt},
-                {
-                    "inlineData": {
-                        "mimeType": mime_type or "audio/wav",
-                        "data": audio_b64
-                    }
+    contents = [{
+        "parts": [
+            {"text": prompt},
+            {
+                "inlineData": {
+                    "mimeType": mime_type or "audio/wav",
+                    "data": audio_b64
                 }
-            ]
-        }],
-        "generationConfig": {
-            "temperature": 0.1
-        }
-    }
+            }
+        ]
+    }]
 
-    ultimo_error = None
-    for modelo in MODELOS_GEMINI:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
-        try:
-            resp = requests.post(url, json=payload, timeout=30)
-            if resp.status_code == 404:
-                ultimo_error = f"Modelo {modelo} no disponible."
-                continue
-            if resp.status_code in (400, 401, 403):
-                raise RuntimeError("Clave GEMINI_API_KEY inválida o sin permisos. Verifica tu clave en Google AI Studio.")
-            if resp.status_code == 429:
-                raise RuntimeError("Límite temporal de consultas gratuitas alcanzado. Espera unos segundos e intenta de nuevo.")
-
-            resp.raise_for_status()
-            data = resp.json()
-            partes = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            texto = " ".join(p.get("text", "") for p in partes if "text" in p).strip()
-            return texto
-        except (requests.exceptions.RequestException, KeyError, IndexError) as e:
-            ultimo_error = str(e)
-            continue
-
-    raise RuntimeError(f"No se pudo transcribir el audio ({ultimo_error}).")
+    return ejecutar_llamada_gemini(
+        api_key=api_key,
+        contents=contents,
+        modelo_preferido=modelo_preferido,
+        modelos_disponibles=modelos_disponibles,
+        nivel_razonamiento=nivel_razonamiento,
+        temperatura=0.1,
+        como_json=False
+    )
 
 
-def generar_3_opciones_ia(borrador: str, formato: str, ubicacion: str, item_desc: str) -> list:
-    """
-    Envía el borrador del inspector a Gemini y retorna exactamente 3 opciones
-    de redacción técnica PBIP/BASC listas para elegir.
-    """
+def generar_3_opciones_ia(
+    borrador: str,
+    formato: str,
+    ubicacion: str,
+    item_desc: str,
+    modelo_preferido: str,
+    modelos_disponibles: list,
+    nivel_razonamiento: str
+) -> list:
+    """Transforma el borrador del inspector en 3 opciones de redacción técnica PBIP/BASC."""
     api_key = obtener_gemini_api_key()
     if not api_key:
         raise ValueError(
@@ -430,54 +562,40 @@ def generar_3_opciones_ia(borrador: str, formato: str, ubicacion: str, item_desc
         '{"opciones": [{"estilo": "Técnica PBIP", "texto": "..."}, {"estilo": "Directa / Ejecutiva", "texto": "..."}, {"estilo": "Detallada / Seguimiento", "texto": "..."}]}'
     )
 
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.4,
-            "responseMimeType": "application/json"
-        }
-    }
+    contents = [{"parts": [{"text": prompt}]}]
+    texto_raw = ejecutar_llamada_gemini(
+        api_key=api_key,
+        contents=contents,
+        modelo_preferido=modelo_preferido,
+        modelos_disponibles=modelos_disponibles,
+        nivel_razonamiento=nivel_razonamiento,
+        temperatura=0.4,
+        como_json=True
+    )
 
-    ultimo_error = None
-    for modelo in MODELOS_GEMINI:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
-        try:
-            resp = requests.post(url, json=payload, timeout=25)
-            if resp.status_code == 404:
-                ultimo_error = f"Modelo {modelo} no disponible."
-                continue
-            if resp.status_code in (400, 401, 403):
-                raise RuntimeError("Clave GEMINI_API_KEY inválida o sin permisos. Verifica tu clave en Google AI Studio.")
-            if resp.status_code == 429:
-                raise RuntimeError("Límite temporal de consultas gratuitas alcanzado. Espera unos segundos e intenta de nuevo.")
+    texto_limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", texto_raw, flags=re.IGNORECASE).strip()
+    try:
+        parsed = json.loads(texto_limpio)
+    except json.JSONDecodeError as e_json:
+        raise RuntimeError(f"La IA devolvió un formato inesperado ({e_json}). Intenta nuevamente.")
 
-            resp.raise_for_status()
-            data = resp.json()
-            texto_raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            texto_limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", texto_raw, flags=re.IGNORECASE).strip()
-            parsed = json.loads(texto_limpio)
+    opciones = parsed.get("opciones", []) if isinstance(parsed, dict) else parsed
+    validas = []
+    for idx_o, op in enumerate(opciones[:3]):
+        if isinstance(op, dict) and op.get("texto"):
+            validas.append({
+                "estilo": str(op.get("estilo", f"Opción {idx_o + 1}")),
+                "texto": str(op["texto"]).strip()
+            })
+        elif isinstance(op, str) and op.strip():
+            validas.append({
+                "estilo": f"Opción {idx_o + 1}",
+                "texto": op.strip()
+            })
 
-            opciones = parsed.get("opciones", []) if isinstance(parsed, dict) else parsed
-            validas = []
-            for idx_o, op in enumerate(opciones[:3]):
-                if isinstance(op, dict) and op.get("texto"):
-                    validas.append({
-                        "estilo": str(op.get("estilo", f"Opción {idx_o + 1}")),
-                        "texto": str(op["texto"]).strip()
-                    })
-                elif isinstance(op, str) and op.strip():
-                    validas.append({
-                        "estilo": f"Opción {idx_o + 1}",
-                        "texto": op.strip()
-                    })
-
-            if len(validas) >= 1:
-                return validas
-        except (requests.exceptions.RequestException, KeyError, json.JSONDecodeError) as e:
-            ultimo_error = str(e)
-            continue
-
-    raise RuntimeError(f"No se pudieron generar las sugerencias con IA ({ultimo_error}).")
+    if not validas:
+        raise RuntimeError("La IA no devolvió opciones válidas. Intenta nuevamente.")
+    return validas
 
 
 # ==============================================================================
@@ -496,7 +614,6 @@ def quitar_hallazgo_cb(state_key: str, hid_borrar: int):
 
 
 def aplicar_sugerencia_ia_cb(txt_key: str, sug_key: str, texto_elegido: str):
-    """Aplica la opción elegida directamente al cuadro de texto antes del rerun."""
     st.session_state[txt_key] = texto_elegido
     if sug_key in st.session_state:
         del st.session_state[sug_key]
@@ -700,8 +817,10 @@ def optimizar_y_codificar_b64(archivo_subido) -> str:
 # ==============================================================================
 # BARRA LATERAL EJECUTIVA
 # ==============================================================================
-ia_activa = bool(obtener_gemini_api_key())
+api_key_actual = obtener_gemini_api_key()
+ia_activa = bool(api_key_actual)
 micro_disponible = hasattr(st, "audio_input")
+modelos_disponibles = consultar_modelos_habilitados(api_key_actual) if ia_activa else MODELOS_RESPALDO
 
 with st.sidebar:
     st.markdown("""
@@ -724,6 +843,19 @@ with st.sidebar:
     responsable = st.selectbox("Inspector / Responsable", ["OPIP", "Supervisor de Protección", "APP de Guardia"])
 
     st.divider()
+    st.markdown("##### 🧠 Asistente IA y Voz")
+    modelo_ia_sel = st.selectbox(
+        "Modelo Gemini activo (detectado):",
+        options=modelos_disponibles,
+        index=0
+    )
+    nivel_razonamiento_sel = st.select_slider(
+        "Nivel de razonamiento:",
+        options=["Bajo", "Medio", "Alto"],
+        value="Medio"
+    )
+
+    st.divider()
     st.markdown("##### 🔍 Consultar Folio Histórico")
     folio_antiguo = st.number_input("Número de Folio ID:", min_value=1, value=1, step=1)
     if st.button("📄 Reimprimir Folio", use_container_width=True):
@@ -742,8 +874,10 @@ with st.sidebar:
             st.error(f"Error: {err}")
 
     st.divider()
-    estado_ia_lbl = "✨ IA + 🎙️ Voz: Activos" if (ia_activa and micro_disponible) else (
-        "⚠️ Falta GEMINI_API_KEY" if not ia_activa else "⚠️ Actualiza Streamlit >= 1.39"
+    estado_ia_lbl = (
+        f"✨ {modelo_ia_sel} ({nivel_razonamiento_sel})"
+        if ia_activa
+        else "⚠️ Falta GEMINI_API_KEY"
     )
     st.caption(f"{estado_ia_lbl} | Streamlit v{st.__version__}")
 
@@ -763,7 +897,7 @@ st.markdown(f"""
         <span class="hero-chip">🕒 Turno: <b>{turno}</b></span>
         <span class="hero-chip">👤 Inspector: <b>{responsable}</b></span>
         <span class="hero-chip">📷 Hasta <b>{MAX_FOTOS_ITEM} fotos</b> por ítem</span>
-        <span class="hero-chip">🎙️ <b>Dictado por voz</b> + ✨ <b>IA</b></span>
+        <span class="hero-chip">🧠 IA: <b>{modelo_ia_sel}</b> (Razonamiento <b>{nivel_razonamiento_sel}</b>)</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -871,8 +1005,6 @@ for idx, zona in enumerate(zonas):
 
                         c_obs, c_fot = st.columns([1.35, 1.15])
                         with c_obs:
-                            # --- BOTÓN DE MICRÓFONO NATIVO (CELULAR + PC) ---
-                            # Se procesa antes del text_area para inyectar la transcripción en vivo
                             if micro_disponible:
                                 audio_grabado = st.audio_input(
                                     f"🎙️ Dictar hallazgo {letra}) por voz (toca el micrófono, habla y detén):",
@@ -891,7 +1023,10 @@ for idx, zona in enumerate(zonas):
                                                     mime_type=audio_grabado.type or "audio/wav",
                                                     formato=formato_sel,
                                                     ubicacion=eq["ubi"],
-                                                    item_desc=eq["eq"]
+                                                    item_desc=eq["eq"],
+                                                    modelo_preferido=modelo_ia_sel,
+                                                    modelos_disponibles=modelos_disponibles,
+                                                    nivel_razonamiento=nivel_razonamiento_sel
                                                 )
                                             if texto_dictado:
                                                 previo = st.session_state.get(txt_key, "").strip()
@@ -922,9 +1057,8 @@ for idx, zona in enumerate(zonas):
                                 height=95
                             )
 
-                            # Botón de apoyo de redacción IA para este hallazgo
                             if st.button(
-                                "✨ Redactar con IA (3 opciones)",
+                                f"✨ Redactar con IA (3 opciones • {nivel_razonamiento_sel})",
                                 key=f"btn_ia_{key_prefix}_{hid}",
                                 use_container_width=True
                             ):
@@ -933,12 +1067,15 @@ for idx, zona in enumerate(zonas):
                                     st.warning("✍️ Dicta o escribe primero un borrador breve del hallazgo para que la IA lo redacte.")
                                 else:
                                     try:
-                                        with st.spinner("✨ Generando 3 opciones profesionales de redacción..."):
+                                        with st.spinner(f"✨ Analizando con {modelo_ia_sel} (razonamiento {nivel_razonamiento_sel.lower()})..."):
                                             st.session_state[sug_key] = generar_3_opciones_ia(
                                                 borrador=borrador_actual,
                                                 formato=formato_sel,
                                                 ubicacion=eq["ubi"],
-                                                item_desc=eq["eq"]
+                                                item_desc=eq["eq"],
+                                                modelo_preferido=modelo_ia_sel,
+                                                modelos_disponibles=modelos_disponibles,
+                                                nivel_razonamiento=nivel_razonamiento_sel
                                             )
                                     except Exception as err_ia:
                                         st.error(f"⚠️ {err_ia}")
@@ -969,7 +1106,6 @@ for idx, zona in enumerate(zonas):
                                             st.image(arch, caption=f"{letra}) Foto {idx_f + 1}", use_container_width=True)
                                     fotos_usadas_item += len(seleccionadas)
 
-                        # Panel de las 3 opciones generadas por IA (si existen para este hallazgo)
                         if sug_key in st.session_state and st.session_state[sug_key]:
                             st.markdown("**✨ Elige una redacción sugerida:**")
                             opciones_ia = st.session_state[sug_key]
@@ -1003,7 +1139,6 @@ for idx, zona in enumerate(zonas):
                                 "fotos": fotos_h_b64
                             })
 
-                # Barra inferior del ítem: botón para sumar otro hallazgo + contador de fotos
                 c_add, c_cnt = st.columns([1.6, 1.4])
                 with c_add:
                     if len(lista_ids) < MAX_HALLAZGOS_ITEM:
