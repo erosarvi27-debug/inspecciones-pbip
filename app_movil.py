@@ -531,7 +531,7 @@ def generar_3_opciones_ia(
     modelos_disponibles: list,
     nivel_razonamiento: str
 ) -> list:
-    """Transforma el borrador del inspector en 3 opciones de redacción técnica PBIP/BASC."""
+    """Da forma técnica y equilibrada al hallazgo del inspector, sin recomendaciones ni relleno."""
     api_key = obtener_gemini_api_key()
     if not api_key:
         raise ValueError(
@@ -539,27 +539,30 @@ def generar_3_opciones_ia(
         )
 
     prompt = (
-        "Eres un auditor líder experto en protección portuaria (Código PBIP y norma BASC) "
-        "del Terminal Portuario San Nicolás (Shougang Hierro Perú).\n"
-        "Tu tarea es transformar el borrador del inspector de campo en 3 opciones de redacción "
-        "profesional para un informe oficial de inspección.\n\n"
-        f"CONTEXTO:\n"
-        f"- Formato oficial: {formato}\n"
-        f"- Zona / Sección: {ubicacion}\n"
-        f"- Ítem evaluado: {item_desc}\n"
-        f"- Borrador del inspector: {borrador}\n\n"
+        "Eres un redactor técnico de reportes de inspección portuaria (PBIP/BASC). "
+        "Tu única tarea es dar forma profesional y clara al hallazgo descrito en el borrador del inspector, "
+        "sustentando con precisión todos los detalles mencionados.\n\n"
+        f"Contexto solo de referencia (no lo repitas si no aporta): "
+        f"Formato {formato} | Zona: {ubicacion} | Ítem: {item_desc}.\n"
+        f"Borrador del inspector: {borrador}\n\n"
         "REGLAS ESTRICTAS:\n"
-        "1. Redacta en español formal, técnico, objetivo y en tiempo pasado/presente factual "
-        "(evita frases débiles como 'se encuentra pendiente').\n"
-        "2. NO inventes números de puerta, fechas, nombres ni series que no aparezcan en el borrador.\n"
-        "3. NO incluyas prefijos como 'a)', '1)', 'OBS (1)' ni 'Ítem X:', ya que el sistema Word los coloca automáticamente.\n"
-        "4. Cada opción debe tener entre 1 y 3 oraciones claras y completas.\n"
-        "5. Devuelve exactamente 3 opciones con enfoques distintos:\n"
-        "   - Opción 1 (estilo: 'Técnica PBIP'): Precisa de auditoría, indica la condición hallada y la acción requerida.\n"
-        "   - Opción 2 (estilo: 'Directa / Ejecutiva'): Breve, clara y al grano.\n"
-        "   - Opción 3 (estilo: 'Detallada / Seguimiento'): Mayor detalle operativo y énfasis en mantenimiento/control.\n\n"
+        "1. PROHIBIDO RECOMENDAR O SUGERIR ACCIONES: NO indiques qué hacer, ni pidas reparaciones, "
+        "cambios o mantenimientos (nunca escribas 'requiere mantenimiento', 'se debe cambiar', "
+        "'se recomienda', 'es necesario reparar', 'solicitar revisión', etc.). "
+        "Limítate exclusivamente a describir la condición o hecho observado.\n"
+        "2. EXTENSIÓN EQUILIBRADA: Ni telegráfico/muy corto ni extenso con relleno. "
+        "Sustenta de forma clara cada punto del borrador en 1 o 2 oraciones bien estructuradas.\n"
+        "3. CERO FLORO: Evita introducciones vacías como 'Durante la inspección realizada se pudo evidenciar que...', "
+        "'con la finalidad de garantizar la seguridad portuaria...' o 'en cumplimiento de la normativa vigente...'.\n"
+        "4. FIDELIDAD TOTAL: No inventes fechas, códigos, números de puerta, marcas, causas ni consecuencias "
+        "que no estén en el borrador.\n"
+        "5. NO pongas prefijos como 'a)', '1)', 'OBS' ni 'Ítem X:'.\n"
+        "6. Genera exactamente 3 opciones estrictamente descriptivas (sin recomendaciones):\n"
+        "   - Opción 1 (estilo: 'Técnica objetiva'): Directa y precisa, entre 22 y 32 palabras.\n"
+        "   - Opción 2 (estilo: 'Descriptiva equilibrada'): Redacción fluida que sustenta claramente cada detalle del borrador, entre 28 y 38 palabras.\n"
+        "   - Opción 3 (estilo: 'Formal de reporte'): Tono sobrio y estructurado de informe técnico, entre 30 y 42 palabras.\n\n"
         'Responde ÚNICAMENTE con un JSON válido con esta estructura exacta:\n'
-        '{"opciones": [{"estilo": "Técnica PBIP", "texto": "..."}, {"estilo": "Directa / Ejecutiva", "texto": "..."}, {"estilo": "Detallada / Seguimiento", "texto": "..."}]}'
+        '{"opciones": [{"estilo": "Técnica objetiva", "texto": "..."}, {"estilo": "Descriptiva equilibrada", "texto": "..."}, {"estilo": "Formal de reporte", "texto": "..."}]}'
     )
 
     contents = [{"parts": [{"text": prompt}]}]
@@ -569,7 +572,7 @@ def generar_3_opciones_ia(
         modelo_preferido=modelo_preferido,
         modelos_disponibles=modelos_disponibles,
         nivel_razonamiento=nivel_razonamiento,
-        temperatura=0.4,
+        temperatura=0.3,
         como_json=True
     )
 
@@ -596,8 +599,7 @@ def generar_3_opciones_ia(
     if not validas:
         raise RuntimeError("La IA no devolvió opciones válidas. Intenta nuevamente.")
     return validas
-
-
+    
 # ==============================================================================
 # CALLBACKS PARA HALLAZGOS Y SUGERENCIAS IA
 # ==============================================================================
