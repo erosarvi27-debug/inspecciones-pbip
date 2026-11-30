@@ -1,6 +1,10 @@
 import io
+import re
 import json
 import base64
+import hashlib
+import requests
+import toml
 import streamlit as st
 from datetime import date
 import db_cloud
@@ -23,7 +27,7 @@ st.set_page_config(
 )
 
 # ==============================================================================
-# ESTILO VISUAL EJECUTIVO DE ALTO CONTRASTE
+# ESTILO VISUAL EJECUTIVO DE ALTO CONTRASTE (CELULAR + PC)
 # ==============================================================================
 st.markdown("""
 <style>
@@ -222,6 +226,47 @@ st.markdown("""
         margin-top: 0.3rem;
     }
 
+    /* Grabador de voz estilizado para móvil y PC */
+    div[data-testid="stAudioInput"] {
+        background: #f8fafc;
+        border: 1px dashed #94a3b8;
+        border-radius: 10px;
+        padding: 0.45rem 0.7rem;
+        margin-bottom: 0.45rem;
+    }
+    div[data-testid="stAudioInput"] label {
+        font-size: 0.82rem !important;
+        font-weight: 600 !important;
+        color: #0f2d52 !important;
+    }
+
+    /* Tarjetas de sugerencias IA */
+    .ai-box {
+        background: #f8fafc;
+        border: 1px solid #cbd5e1;
+        border-left: 4px solid #2563eb;
+        border-radius: 10px;
+        padding: 0.75rem 0.9rem;
+        margin-bottom: 0.45rem;
+    }
+    .ai-tag {
+        display: inline-block;
+        background: #dbeafe;
+        color: #1e40af !important;
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 0.14rem 0.55rem;
+        border-radius: 999px;
+        margin-bottom: 0.35rem;
+        text-transform: uppercase;
+    }
+    .ai-text {
+        font-size: 0.87rem;
+        color: #0f172a !important;
+        line-height: 1.4;
+        margin: 0;
+    }
+
     /* KPIs */
     .kpi-card {
         background: #ffffff !important;
@@ -263,7 +308,180 @@ if "db_initialized_v4" not in st.session_state:
         pass
 
 # ==============================================================================
-# CALLBACKS PARA AGREGAR / QUITAR HALLAZGOS SIN PERDER LA PESTAÑA ACTIVA
+# ASISTENTE DE VOZ Y REDACCIÓN IA (GEMINI API MULTIMODAL VÍA REQUESTS)
+# ==============================================================================
+MODELOS_GEMINI = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+
+
+def obtener_gemini_api_key() -> str:
+    """Obtiene GEMINI_API_KEY desde Streamlit Secrets o .streamlit/secrets.toml."""
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    try:
+        cfg = toml.load(".streamlit/secrets.toml")
+        if "GEMINI_API_KEY" in cfg:
+            return str(cfg["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def transcribir_audio_ia(audio_bytes: bytes, mime_type: str, formato: str, ubicacion: str, item_desc: str) -> str:
+    """
+    Transcribe un dictado de voz (desde celular o PC) a texto limpio en español
+    con terminología portuaria PBIP/BASC usando Gemini multimodal.
+    """
+    api_key = obtener_gemini_api_key()
+    if not api_key:
+        raise ValueError(
+            "Falta configurar GEMINI_API_KEY en Streamlit Cloud → Settings → Secrets para usar el dictado por voz."
+        )
+
+    audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
+    prompt = (
+        "Transcribe fielmente al español el siguiente audio dictado por un inspector de seguridad "
+        "portuaria en el Terminal Portuario San Nicolás (Shougang Hierro Perú).\n"
+        f"Contexto del punto inspeccionado: Formato {formato} | Zona: {ubicacion} | Ítem: {item_desc}.\n"
+        "Reglas estrictas:\n"
+        "1. Elimina muletillas ('eh', 'mmm', 'este') y corrige puntuación y ortografía.\n"
+        "2. Conserva con exactitud todos los números de puertas, candados, fechas, marcas y nombres mencionados.\n"
+        "3. Reconoce términos frecuentes del terminal: PBIP, BASC, OPIP, APP, CCTV, S.E.E., Gantry, Cabezo, Garita, Muelle, CORPRISEG.\n"
+        "4. NO agregues prefijos como 'a)', 'OBS (1)' ni inventes información que no esté en el audio.\n"
+        "5. Devuelve ÚNICAMENTE el texto transcrito limpio. Si el audio solo contiene ruido o silencio, devuelve vacío."
+    )
+
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {
+                    "inlineData": {
+                        "mimeType": mime_type or "audio/wav",
+                        "data": audio_b64
+                    }
+                }
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.1
+        }
+    }
+
+    ultimo_error = None
+    for modelo in MODELOS_GEMINI:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
+        try:
+            resp = requests.post(url, json=payload, timeout=30)
+            if resp.status_code == 404:
+                ultimo_error = f"Modelo {modelo} no disponible."
+                continue
+            if resp.status_code in (400, 401, 403):
+                raise RuntimeError("Clave GEMINI_API_KEY inválida o sin permisos. Verifica tu clave en Google AI Studio.")
+            if resp.status_code == 429:
+                raise RuntimeError("Límite temporal de consultas gratuitas alcanzado. Espera unos segundos e intenta de nuevo.")
+
+            resp.raise_for_status()
+            data = resp.json()
+            partes = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            texto = " ".join(p.get("text", "") for p in partes if "text" in p).strip()
+            return texto
+        except (requests.exceptions.RequestException, KeyError, IndexError) as e:
+            ultimo_error = str(e)
+            continue
+
+    raise RuntimeError(f"No se pudo transcribir el audio ({ultimo_error}).")
+
+
+def generar_3_opciones_ia(borrador: str, formato: str, ubicacion: str, item_desc: str) -> list:
+    """
+    Envía el borrador del inspector a Gemini y retorna exactamente 3 opciones
+    de redacción técnica PBIP/BASC listas para elegir.
+    """
+    api_key = obtener_gemini_api_key()
+    if not api_key:
+        raise ValueError(
+            "Falta configurar GEMINI_API_KEY en Streamlit Cloud → Settings → Secrets."
+        )
+
+    prompt = (
+        "Eres un auditor líder experto en protección portuaria (Código PBIP y norma BASC) "
+        "del Terminal Portuario San Nicolás (Shougang Hierro Perú).\n"
+        "Tu tarea es transformar el borrador del inspector de campo en 3 opciones de redacción "
+        "profesional para un informe oficial de inspección.\n\n"
+        f"CONTEXTO:\n"
+        f"- Formato oficial: {formato}\n"
+        f"- Zona / Sección: {ubicacion}\n"
+        f"- Ítem evaluado: {item_desc}\n"
+        f"- Borrador del inspector: {borrador}\n\n"
+        "REGLAS ESTRICTAS:\n"
+        "1. Redacta en español formal, técnico, objetivo y en tiempo pasado/presente factual "
+        "(evita frases débiles como 'se encuentra pendiente').\n"
+        "2. NO inventes números de puerta, fechas, nombres ni series que no aparezcan en el borrador.\n"
+        "3. NO incluyas prefijos como 'a)', '1)', 'OBS (1)' ni 'Ítem X:', ya que el sistema Word los coloca automáticamente.\n"
+        "4. Cada opción debe tener entre 1 y 3 oraciones claras y completas.\n"
+        "5. Devuelve exactamente 3 opciones con enfoques distintos:\n"
+        "   - Opción 1 (estilo: 'Técnica PBIP'): Precisa de auditoría, indica la condición hallada y la acción requerida.\n"
+        "   - Opción 2 (estilo: 'Directa / Ejecutiva'): Breve, clara y al grano.\n"
+        "   - Opción 3 (estilo: 'Detallada / Seguimiento'): Mayor detalle operativo y énfasis en mantenimiento/control.\n\n"
+        'Responde ÚNICAMENTE con un JSON válido con esta estructura exacta:\n'
+        '{"opciones": [{"estilo": "Técnica PBIP", "texto": "..."}, {"estilo": "Directa / Ejecutiva", "texto": "..."}, {"estilo": "Detallada / Seguimiento", "texto": "..."}]}'
+    )
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.4,
+            "responseMimeType": "application/json"
+        }
+    }
+
+    ultimo_error = None
+    for modelo in MODELOS_GEMINI:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent?key={api_key}"
+        try:
+            resp = requests.post(url, json=payload, timeout=25)
+            if resp.status_code == 404:
+                ultimo_error = f"Modelo {modelo} no disponible."
+                continue
+            if resp.status_code in (400, 401, 403):
+                raise RuntimeError("Clave GEMINI_API_KEY inválida o sin permisos. Verifica tu clave en Google AI Studio.")
+            if resp.status_code == 429:
+                raise RuntimeError("Límite temporal de consultas gratuitas alcanzado. Espera unos segundos e intenta de nuevo.")
+
+            resp.raise_for_status()
+            data = resp.json()
+            texto_raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            texto_limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", texto_raw, flags=re.IGNORECASE).strip()
+            parsed = json.loads(texto_limpio)
+
+            opciones = parsed.get("opciones", []) if isinstance(parsed, dict) else parsed
+            validas = []
+            for idx_o, op in enumerate(opciones[:3]):
+                if isinstance(op, dict) and op.get("texto"):
+                    validas.append({
+                        "estilo": str(op.get("estilo", f"Opción {idx_o + 1}")),
+                        "texto": str(op["texto"]).strip()
+                    })
+                elif isinstance(op, str) and op.strip():
+                    validas.append({
+                        "estilo": f"Opción {idx_o + 1}",
+                        "texto": op.strip()
+                    })
+
+            if len(validas) >= 1:
+                return validas
+        except (requests.exceptions.RequestException, KeyError, json.JSONDecodeError) as e:
+            ultimo_error = str(e)
+            continue
+
+    raise RuntimeError(f"No se pudieron generar las sugerencias con IA ({ultimo_error}).")
+
+
+# ==============================================================================
+# CALLBACKS PARA HALLAZGOS Y SUGERENCIAS IA
 # ==============================================================================
 def agregar_hallazgo_cb(state_key: str, next_key: str):
     if len(st.session_state[state_key]) < MAX_HALLAZGOS_ITEM:
@@ -275,6 +493,18 @@ def agregar_hallazgo_cb(state_key: str, next_key: str):
 def quitar_hallazgo_cb(state_key: str, hid_borrar: int):
     if len(st.session_state[state_key]) > 1 and hid_borrar in st.session_state[state_key]:
         st.session_state[state_key].remove(hid_borrar)
+
+
+def aplicar_sugerencia_ia_cb(txt_key: str, sug_key: str, texto_elegido: str):
+    """Aplica la opción elegida directamente al cuadro de texto antes del rerun."""
+    st.session_state[txt_key] = texto_elegido
+    if sug_key in st.session_state:
+        del st.session_state[sug_key]
+
+
+def cerrar_sugerencias_ia_cb(sug_key: str):
+    if sug_key in st.session_state:
+        del st.session_state[sug_key]
 
 
 # ==============================================================================
@@ -470,6 +700,9 @@ def optimizar_y_codificar_b64(archivo_subido) -> str:
 # ==============================================================================
 # BARRA LATERAL EJECUTIVA
 # ==============================================================================
+ia_activa = bool(obtener_gemini_api_key())
+micro_disponible = hasattr(st, "audio_input")
+
 with st.sidebar:
     st.markdown("""
     <div class="sidebar-brand">
@@ -509,7 +742,10 @@ with st.sidebar:
             st.error(f"Error: {err}")
 
     st.divider()
-    st.caption(f"⚙️ Frontend: Streamlit v{st.__version__}")
+    estado_ia_lbl = "✨ IA + 🎙️ Voz: Activos" if (ia_activa and micro_disponible) else (
+        "⚠️ Falta GEMINI_API_KEY" if not ia_activa else "⚠️ Actualiza Streamlit >= 1.39"
+    )
+    st.caption(f"{estado_ia_lbl} | Streamlit v{st.__version__}")
 
 # ==============================================================================
 # ENCABEZADO HERO CORPORATIVO
@@ -527,12 +763,13 @@ st.markdown(f"""
         <span class="hero-chip">🕒 Turno: <b>{turno}</b></span>
         <span class="hero-chip">👤 Inspector: <b>{responsable}</b></span>
         <span class="hero-chip">📷 Hasta <b>{MAX_FOTOS_ITEM} fotos</b> por ítem</span>
+        <span class="hero-chip">🎙️ <b>Dictado por voz</b> + ✨ <b>IA</b></span>
     </div>
 </div>
 """, unsafe_allow_html=True)
 
 # ==============================================================================
-# CUERPO DE EVALUACIÓN POR ZONAS / SECCIONES (CON MÚLTIPLES HALLAZGOS POR ÍTEM)
+# CUERPO DE EVALUACIÓN POR ZONAS (HALLAZGOS MÚLTIPLES + DICTADO VOZ + IA)
 # ==============================================================================
 items_actuales = INVENTARIO_R01 if formato_sel == "R01-004-21" else PREGUNTAS_CHECKLIST[formato_sel]
 opciones_estado = info_fmt["opciones"]
@@ -590,7 +827,7 @@ for idx, zona in enumerate(zonas):
                 )
             with col_chk:
                 tiene_obs = st.checkbox(
-                    f"📝 Registrar Hallazgos / Fotos (hasta {MAX_FOTOS_ITEM} fotos)",
+                    f"📝 Registrar Hallazgos / Voz / Fotos (hasta {MAX_FOTOS_ITEM} fotos)",
                     value=(estado == estado_alerta),
                     key=f"chk_{key_prefix}"
                 )
@@ -609,6 +846,12 @@ for idx, zona in enumerate(zonas):
 
                 for idx_h, hid in enumerate(lista_ids):
                     letra = chr(97 + idx_h) if idx_h < 26 else str(idx_h + 1)
+                    txt_key = f"obs_{key_prefix}_{hid}"
+                    sug_key = f"ia_sug_{key_prefix}_{hid}"
+                    aud_key = f"aud_{key_prefix}_{hid}"
+                    aud_hash_key = f"aud_hash_{key_prefix}_{hid}"
+                    aud_err_key = f"aud_err_{key_prefix}_{hid}"
+
                     with st.container(border=True):
                         c_hdr_l, c_hdr_r = st.columns([4, 1])
                         with c_hdr_l:
@@ -626,14 +869,80 @@ for idx, zona in enumerate(zonas):
                                     use_container_width=True
                                 )
 
-                        c_obs, c_fot = st.columns([1.3, 1.2])
+                        c_obs, c_fot = st.columns([1.35, 1.15])
                         with c_obs:
+                            # --- BOTÓN DE MICRÓFONO NATIVO (CELULAR + PC) ---
+                            # Se procesa antes del text_area para inyectar la transcripción en vivo
+                            if micro_disponible:
+                                audio_grabado = st.audio_input(
+                                    f"🎙️ Dictar hallazgo {letra}) por voz (toca el micrófono, habla y detén):",
+                                    key=aud_key
+                                )
+                                if audio_grabado is not None:
+                                    audio_bytes = audio_grabado.getvalue()
+                                    audio_hash = hashlib.md5(audio_bytes).hexdigest()
+                                    if st.session_state.get(aud_hash_key) != audio_hash:
+                                        st.session_state[aud_hash_key] = audio_hash
+                                        st.session_state.pop(aud_err_key, None)
+                                        try:
+                                            with st.spinner("🎙️ Transcribiendo dictado de voz..."):
+                                                texto_dictado = transcribir_audio_ia(
+                                                    audio_bytes=audio_bytes,
+                                                    mime_type=audio_grabado.type or "audio/wav",
+                                                    formato=formato_sel,
+                                                    ubicacion=eq["ubi"],
+                                                    item_desc=eq["eq"]
+                                                )
+                                            if texto_dictado:
+                                                previo = st.session_state.get(txt_key, "").strip()
+                                                st.session_state[txt_key] = (
+                                                    f"{previo} {texto_dictado}".strip()
+                                                    if previo
+                                                    else texto_dictado
+                                                )
+                                            else:
+                                                st.session_state[aud_err_key] = (
+                                                    "No se detectó voz clara en la grabación. "
+                                                    "Intenta hablar más cerca del micrófono."
+                                                )
+                                        except Exception as err_aud:
+                                            st.session_state[aud_err_key] = str(err_aud)
+                                else:
+                                    st.session_state.pop(aud_hash_key, None)
+
+                                if st.session_state.get(aud_err_key):
+                                    st.warning(f"⚠️ {st.session_state[aud_err_key]}")
+                            else:
+                                st.info("🎙️ Actualiza Streamlit (`pip install --upgrade streamlit`) para habilitar el micrófono.")
+
                             txt_h = st.text_area(
                                 f"Descripción del hallazgo {letra}):",
-                                key=f"obs_{key_prefix}_{hid}",
-                                placeholder=f"Ej. El candado de la puerta N°... presenta corrosión y requiere mantenimiento...",
+                                key=txt_key,
+                                placeholder="Dicta con el micrófono arriba o escribe una idea breve y pulsa ✨ Redactar con IA...",
                                 height=95
                             )
+
+                            # Botón de apoyo de redacción IA para este hallazgo
+                            if st.button(
+                                "✨ Redactar con IA (3 opciones)",
+                                key=f"btn_ia_{key_prefix}_{hid}",
+                                use_container_width=True
+                            ):
+                                borrador_actual = st.session_state.get(txt_key, "").strip()
+                                if not borrador_actual:
+                                    st.warning("✍️ Dicta o escribe primero un borrador breve del hallazgo para que la IA lo redacte.")
+                                else:
+                                    try:
+                                        with st.spinner("✨ Generando 3 opciones profesionales de redacción..."):
+                                            st.session_state[sug_key] = generar_3_opciones_ia(
+                                                borrador=borrador_actual,
+                                                formato=formato_sel,
+                                                ubicacion=eq["ubi"],
+                                                item_desc=eq["eq"]
+                                            )
+                                    except Exception as err_ia:
+                                        st.error(f"⚠️ {err_ia}")
+
                         with c_fot:
                             archivos_h = st.file_uploader(
                                 f"📷 Foto(s) del hallazgo {letra}) (opcional):",
@@ -659,6 +968,34 @@ for idx, zona in enumerate(zonas):
                                         with cols_prev[idx_f % 3]:
                                             st.image(arch, caption=f"{letra}) Foto {idx_f + 1}", use_container_width=True)
                                     fotos_usadas_item += len(seleccionadas)
+
+                        # Panel de las 3 opciones generadas por IA (si existen para este hallazgo)
+                        if sug_key in st.session_state and st.session_state[sug_key]:
+                            st.markdown("**✨ Elige una redacción sugerida:**")
+                            opciones_ia = st.session_state[sug_key]
+                            cols_ia = st.columns(len(opciones_ia))
+                            for idx_op, op_data in enumerate(opciones_ia):
+                                with cols_ia[idx_op]:
+                                    st.markdown(
+                                        f'<div class="ai-box">'
+                                        f'<div class="ai-tag">Opción {idx_op + 1} • {op_data["estilo"]}</div>'
+                                        f'<p class="ai-text">{op_data["texto"]}</p>'
+                                        f'</div>',
+                                        unsafe_allow_html=True
+                                    )
+                                    st.button(
+                                        f"✅ Usar opción {idx_op + 1}",
+                                        key=f"use_ia_{key_prefix}_{hid}_{idx_op}",
+                                        on_click=aplicar_sugerencia_ia_cb,
+                                        args=(txt_key, sug_key, op_data["texto"]),
+                                        use_container_width=True
+                                    )
+                            st.button(
+                                "✖️ Cerrar sugerencias",
+                                key=f"close_ia_{key_prefix}_{hid}",
+                                on_click=cerrar_sugerencias_ia_cb,
+                                args=(sug_key,)
+                            )
 
                         if txt_h.strip() or fotos_h_b64:
                             hallazgos_item.append({
