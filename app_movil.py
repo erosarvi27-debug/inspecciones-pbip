@@ -308,12 +308,12 @@ if "db_initialized_v4" not in st.session_state:
         pass
 
 # ==============================================================================
-# DESCUBRIMIENTO AUTOMÁTICO DE MODELOS GEMINI + RAZONAMIENTO MEDIO
+# DESCUBRIMIENTO AUTOMÁTICO DE MODELOS (PRIORIDAD #1: GEMINI 4 HYDROGEN • BAJO)
 # ==============================================================================
 MODELOS_RESPALDO = [
+    "gemini-4-hydrogen",
     "gemini-3-flash-preview",
     "gemini-3-pro-preview",
-    "gemini-2.5-pro",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
@@ -338,8 +338,8 @@ def obtener_gemini_api_key() -> str:
 @st.cache_data(ttl=300, show_spinner=False)
 def consultar_modelos_habilitados(api_key: str) -> list:
     """
-    Consulta directamente la API de Google para obtener los modelos activos
-    disponibles para esta API key y los ordena por capacidad de razonamiento.
+    Consulta la API de Google para listar los modelos activos de esta API key
+    y coloca Gemini 4 Hydrogen como prioridad #1 seguido de Gemini 3 Flash.
     """
     if not api_key:
         return MODELOS_RESPALDO
@@ -351,58 +351,66 @@ def consultar_modelos_habilitados(api_key: str) -> list:
             return MODELOS_RESPALDO
 
         data = resp.json()
-        modelos_validos = []
-        exclusiones = ("embedding", "imagen", "veo", "aqa", "tts", "robotics", "computer-use")
+        pares_validos = []
+        exclusiones = ("embedding", "imagen", "veo", "aqa", "tts", "robotics", "computer-use", "genie")
 
         for m in data.get("models", []):
             metodos = m.get("supportedGenerationMethods", [])
             if "generateContent" not in metodos:
                 continue
             nombre = m.get("name", "").replace("models/", "").strip()
-            if not nombre or any(ex in nombre.lower() for ex in exclusiones):
-                continue
-            if "gemini" in nombre.lower():
-                modelos_validos.append(nombre)
+            display = str(m.get("displayName", "") or "").strip()
+            combo = f"{nombre} {display}".lower()
 
-        if not modelos_validos:
+            if not nombre or any(ex in combo for ex in exclusiones):
+                continue
+            if "gemini" in combo or "hydrogen" in combo:
+                pares_validos.append((nombre, display))
+
+        if not pares_validos:
             return MODELOS_RESPALDO
 
-        def prioridad_modelo(nombre_m: str) -> int:
-            nl = nombre_m.lower()
-            if "gemini-3" in nl and "flash" in nl:
+        def prioridad_modelo(par: tuple) -> int:
+            combo = f"{par[0]} {par[1]}".lower()
+            if "hydrogen" in combo:
+                return 0
+            if "gemini-4" in combo or "gemini 4" in combo:
                 return 1
-            if "gemini-3" in nl and "pro" in nl:
+            if ("gemini-3" in combo or "gemini 3" in combo) and "flash" in combo:
                 return 2
-            if "gemini-2.5-pro" in nl:
+            if ("gemini-3" in combo or "gemini 3" in combo) and "pro" in combo:
                 return 3
-            if "gemini-2.5-flash" in nl and "lite" not in nl:
+            if "gemini-2.5-flash" in combo and "lite" not in combo:
                 return 4
-            if "gemini-2.5-flash-lite" in nl:
+            if "gemini-2.5-flash-lite" in combo:
                 return 5
+            if "gemini-2.5-pro" in combo:
+                return 6
             return 10
 
-        modelos_ordenados = sorted(list(dict.fromkeys(modelos_validos)), key=prioridad_modelo)
-        return modelos_ordenados
+        ordenados = sorted(pares_validos, key=prioridad_modelo)
+        unicos = list(dict.fromkeys(n for n, _ in ordenados))
+        return unicos
     except Exception:
         return MODELOS_RESPALDO
 
 
 def construir_generation_config(modelo: str, nivel_razonamiento: str, temperatura: float, como_json: bool = False) -> dict:
     """
-    Configura el nivel de razonamiento (Bajo / Medio / Alto) adaptado a Gemini 3.x y 2.5.x.
+    Configura el nivel de razonamiento (Bajo / Medio / Alto) para Gemini 4, 3 y 2.5.
     """
     cfg = {"temperature": temperatura}
     if como_json:
         cfg["responseMimeType"] = "application/json"
 
     ml = modelo.lower()
-    mapa_nivel_g3 = {"Bajo": "LOW", "Medio": "MEDIUM", "Alto": "HIGH"}
+    mapa_nivel = {"Bajo": "LOW", "Medio": "MEDIUM", "Alto": "HIGH"}
     mapa_budget_g25 = {"Bajo": 1024, "Medio": 8192, "Alto": 24576}
 
-    if "gemini-3" in ml:
-        cfg["thinkingConfig"] = {"thinkingLevel": mapa_nivel_g3.get(nivel_razonamiento, "MEDIUM")}
+    if "hydrogen" in ml or "gemini-4" in ml or "gemini-3" in ml:
+        cfg["thinkingConfig"] = {"thinkingLevel": mapa_nivel.get(nivel_razonamiento, "LOW")}
     elif "gemini-2.5" in ml and "lite" not in ml:
-        cfg["thinkingConfig"] = {"thinkingBudget": mapa_budget_g25.get(nivel_razonamiento, 8192)}
+        cfg["thinkingConfig"] = {"thinkingBudget": mapa_budget_g25.get(nivel_razonamiento, 1024)}
 
     return cfg
 
@@ -416,7 +424,7 @@ def ejecutar_llamada_gemini(
     temperatura: float,
     como_json: bool = False
 ) -> str:
-    """Ejecuta generateContent probando el modelo elegido y haciendo respaldo automático si alguno falla."""
+    """Ejecuta generateContent probando el modelo elegido y haciendo respaldo automático si llega a cuota o falla."""
     candidatos = [modelo_preferido] + [m for m in modelos_disponibles if m != modelo_preferido]
     ultimo_error = "Sin respuesta del servidor"
 
@@ -454,7 +462,6 @@ def ejecutar_llamada_gemini(
 
             data = resp.json()
             partes = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            # Ignorar bloques internos de pensamiento (thought=True) y tomar la respuesta final
             textos = [p.get("text", "") for p in partes if "text" in p and not p.get("thought", False)]
             resultado = " ".join(textos).strip()
             if resultado:
@@ -476,10 +483,9 @@ def transcribir_audio_ia(
     ubicacion: str,
     item_desc: str,
     modelo_preferido: str,
-    modelos_disponibles: list,
-    nivel_razonamiento: str
+    modelos_disponibles: list
 ) -> str:
-    """Transcribe un dictado de voz (celular o PC) a texto limpio PBIP/BASC."""
+    """Transcribe un dictado de voz (celular o PC) a texto limpio PBIP/BASC siempre en nivel Bajo."""
     api_key = obtener_gemini_api_key()
     if not api_key:
         raise ValueError(
@@ -516,7 +522,7 @@ def transcribir_audio_ia(
         contents=contents,
         modelo_preferido=modelo_preferido,
         modelos_disponibles=modelos_disponibles,
-        nivel_razonamiento=nivel_razonamiento,
+        nivel_razonamiento="Bajo",
         temperatura=0.1,
         como_json=False
     )
@@ -599,7 +605,8 @@ def generar_3_opciones_ia(
     if not validas:
         raise RuntimeError("La IA no devolvió opciones válidas. Intenta nuevamente.")
     return validas
-    
+
+
 # ==============================================================================
 # CALLBACKS PARA HALLAZGOS Y SUGERENCIAS IA
 # ==============================================================================
@@ -854,7 +861,7 @@ with st.sidebar:
     nivel_razonamiento_sel = st.select_slider(
         "Nivel de razonamiento:",
         options=["Bajo", "Medio", "Alto"],
-        value="Medio"
+        value="Bajo"
     )
 
     st.divider()
@@ -1027,8 +1034,7 @@ for idx, zona in enumerate(zonas):
                                                     ubicacion=eq["ubi"],
                                                     item_desc=eq["eq"],
                                                     modelo_preferido=modelo_ia_sel,
-                                                    modelos_disponibles=modelos_disponibles,
-                                                    nivel_razonamiento=nivel_razonamiento_sel
+                                                    modelos_disponibles=modelos_disponibles
                                                 )
                                             if texto_dictado:
                                                 previo = st.session_state.get(txt_key, "").strip()
@@ -1069,7 +1075,7 @@ for idx, zona in enumerate(zonas):
                                     st.warning("✍️ Dicta o escribe primero un borrador breve del hallazgo para que la IA lo redacte.")
                                 else:
                                     try:
-                                        with st.spinner(f"✨ Analizando con {modelo_ia_sel} (razonamiento {nivel_razonamiento_sel.lower()})..."):
+                                        with st.spinner(f"✨ Redactando con {modelo_ia_sel} (razonamiento {nivel_razonamiento_sel.lower()})..."):
                                             st.session_state[sug_key] = generar_3_opciones_ia(
                                                 borrador=borrador_actual,
                                                 formato=formato_sel,
